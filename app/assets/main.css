@@ -1,0 +1,46 @@
+:root {
+  color-scheme: dark;
+  --bg0: #0a0b0e;
+  --bg1: #12141a;
+  --bg2: #1a1d26;
+  --stroke: rgba(255, 255, 255, 0.08);
+  --text: rgba(255, 255, 255, 0.92);
+  --muted: rgba(255, 255, 255, 0.55);
+  --accent: #5b8cff;
+  --accent2: #7c5cff;
+  --danger: #ff5b7a;
+  --radius: 16px;
+  --shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+  font-family:
+    system-ui,
+    -apple-system,
+    'SF Pro Text',
+    'SF Pro Display',
+    'Helvetica Neue',
+    sans-serif;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  min-height: 100%;
+  background: var(--bg0);
+  color: var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+
+::selection {
+  background: rgba(91, 140, 255, 0.35);
+}
+
+button,
+input {
+  font: inherit;
+}

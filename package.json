@@ -1,0 +1,52 @@
+{
+  "name": "FAWE",
+  "version": "0.1.0",
+  "description": "macOS-friendly PDF stamping with transparent images",
+  "type": "module",
+  "private": true,
+  "main": "electron/main.mjs",
+  "scripts": {
+    "dev": "nuxt dev",
+    "build": "nuxt build",
+    "generate": "nuxt generate",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare",
+    "electron:dev": "concurrently -k \"nuxt dev --port 3000\" \"wait-on http://127.0.0.1:3000 && electron .\"",
+    "electron:pack": "NUXT_APP_BASE_URL=./ nuxt generate && electron-builder --mac",
+    "electron:pack:zip": "NUXT_APP_BASE_URL=./ nuxt generate && electron-builder --mac zip",
+    "electron:preview": "NUXT_APP_BASE_URL=./ nuxt generate && ELECTRON_USE_FILE=1 electron ."
+  },
+  "dependencies": {
+    "nuxt": "^4.4.2",
+    "pdf-lib": "^1.17.1",
+    "pdfjs-dist": "^4.10.38",
+    "vue": "^3.5.30",
+    "vue-router": "^5.0.4"
+  },
+  "devDependencies": {
+    "concurrently": "^9.2.1",
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.0",
+    "wait-on": "^8.0.3"
+  },
+  "build": {
+    "appId": "com.fawe.app",
+    "productName": "FAWE",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "electron/**/*",
+      ".output/public/**/*",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.icns",
+      "target": [
+        "dmg",
+        "zip"
+      ]
+    }
+  }
+}
