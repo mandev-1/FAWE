@@ -81,6 +81,164 @@ const busy = ref(false)
 const error = ref('')
 const successPath = ref('')
 
+/** Floating pen (quill) tool — future drawing / edit behaviour. */
+const penEditMode = ref(false)
+const penEditToast = ref('')
+let penEditToastTimer: ReturnType<typeof setTimeout> | null = null
+
+function togglePenEditMode() {
+  penEditMode.value = !penEditMode.value
+  penEditToast.value = 'Toggle edit mode'
+  if (penEditToastTimer) clearTimeout(penEditToastTimer)
+  penEditToastTimer = setTimeout(() => {
+    penEditToast.value = ''
+    penEditToastTimer = null
+  }, 2200)
+}
+
+/** Scroll the PDF by dragging (hand tool). Off = select / default arrow. */
+const canvasPanMode = ref(false)
+const canvasPanning = ref(false)
+let canvasPanSession: { pointerId: number; startX: number; startY: number } | null = null
+
+/** Smoothed pointer velocity (px per event) for release inertia. */
+let panVelX = 0
+let panVelY = 0
+const PAN_VEL_BLEND = 0.42
+/** Scales release velocity into coast distance (trackpad-like). */
+const PAN_INERTIA_BOOST = 2.35
+const PAN_INERTIA_FRICTION = 0.965
+const PAN_INERTIA_MIN = 0.42
+let canvasPanInertiaRaf: number | null = null
+
+function stopCanvasPanInertia() {
+  if (canvasPanInertiaRaf !== null) {
+    cancelAnimationFrame(canvasPanInertiaRaf)
+    canvasPanInertiaRaf = null
+  }
+}
+
+function startCanvasPanInertia(vx: number, vy: number) {
+  stopCanvasPanInertia()
+  let curX = vx * PAN_INERTIA_BOOST
+  let curY = vy * PAN_INERTIA_BOOST
+
+  function tick() {
+    const el = canvasRegionRef.value
+    if (!el) {
+      canvasPanInertiaRaf = null
+      return
+    }
+    el.scrollLeft -= curX
+    el.scrollTop -= curY
+    curX *= PAN_INERTIA_FRICTION
+    curY *= PAN_INERTIA_FRICTION
+    if (Math.abs(curX) < PAN_INERTIA_MIN && Math.abs(curY) < PAN_INERTIA_MIN) {
+      canvasPanInertiaRaf = null
+      return
+    }
+    canvasPanInertiaRaf = requestAnimationFrame(tick)
+  }
+
+  canvasPanInertiaRaf = requestAnimationFrame(tick)
+}
+
+function endCanvasPanListeners() {
+  window.removeEventListener('pointermove', onCanvasPanPointerMove)
+  window.removeEventListener('pointerup', onCanvasPanPointerUp)
+  window.removeEventListener('pointercancel', onCanvasPanPointerUp)
+}
+
+function cleanupCanvasPanSession(releasePointerId?: number) {
+  stopCanvasPanInertia()
+  if (!canvasPanSession) return
+  const el = canvasRegionRef.value
+  const pid = releasePointerId ?? canvasPanSession.pointerId
+  try {
+    el?.releasePointerCapture(pid)
+  } catch {
+    /* ignore */
+  }
+  endCanvasPanListeners()
+  canvasPanSession = null
+  canvasPanning.value = false
+  panVelX = 0
+  panVelY = 0
+}
+
+function onCanvasPanPointerMove(e: PointerEvent) {
+  if (!canvasPanSession) return
+  const el = canvasRegionRef.value
+  if (!el) return
+  const dx = e.clientX - canvasPanSession.startX
+  const dy = e.clientY - canvasPanSession.startY
+  if (!canvasPanning.value && (Math.abs(dx) > 5 || Math.abs(dy) > 5)) {
+    canvasPanning.value = true
+    try {
+      el.setPointerCapture(canvasPanSession.pointerId)
+    } catch {
+      /* ignore */
+    }
+  }
+  if (canvasPanning.value) {
+    el.scrollLeft -= e.movementX
+    el.scrollTop -= e.movementY
+    panVelX = panVelX * (1 - PAN_VEL_BLEND) + e.movementX * PAN_VEL_BLEND
+    panVelY = panVelY * (1 - PAN_VEL_BLEND) + e.movementY * PAN_VEL_BLEND
+    e.preventDefault()
+  }
+}
+
+function onCanvasPanPointerUp(e: PointerEvent) {
+  if (!canvasPanSession) return
+  const didPan = canvasPanning.value
+  const vx = panVelX
+  const vy = panVelY
+  cleanupCanvasPanSession(e.pointerId)
+  if (didPan) {
+    const block = (ev: Event) => {
+      ev.preventDefault()
+      ev.stopPropagation()
+      window.removeEventListener('click', block, true)
+    }
+    window.addEventListener('click', block, { capture: true })
+    setTimeout(() => window.removeEventListener('click', block, true), 400)
+    if (
+      Math.abs(vx) > PAN_INERTIA_MIN * 0.35 ||
+      Math.abs(vy) > PAN_INERTIA_MIN * 0.35
+    ) {
+      startCanvasPanInertia(vx, vy)
+    }
+  }
+}
+
+function onCanvasPanPointerDownCapture(e: PointerEvent) {
+  if (!canvasPanMode.value || !pdfBytes.value) return
+  if (e.button !== 0) return
+  if (awaitingClickToPlace.value) return
+  const t = e.target as HTMLElement
+  if (t.closest('.overlay-root')) return
+  if (t.closest('.canvas-float-taskbar')) return
+  if (!canvasRegionRef.value) return
+  stopCanvasPanInertia()
+  panVelX = 0
+  panVelY = 0
+  canvasPanSession = {
+    pointerId: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+  }
+  canvasPanning.value = false
+  window.addEventListener('pointermove', onCanvasPanPointerMove)
+  window.addEventListener('pointerup', onCanvasPanPointerUp)
+  window.addEventListener('pointercancel', onCanvasPanPointerUp)
+}
+
+function toggleCanvasPanMode() {
+  canvasPanMode.value = !canvasPanMode.value
+  if (!canvasPanMode.value) cleanupCanvasPanSession()
+}
+
 /** Preview zoom (CSS `zoom`); pinch / Ctrl+wheel adjust. */
 const zoom = ref(1)
 const zoomPercent = computed(() => Math.round(zoom.value * 100))
@@ -162,6 +320,10 @@ const canvasCtxMenuStyle = computed(() => {
 /** True after the user highlights a thumbnail and arms insert; then wait for one PDF click. */
 const awaitingClickToPlace = ref(false)
 
+watch(awaitingClickToPlace, (armed) => {
+  if (armed) cleanupCanvasPanSession()
+})
+
 /** Per-page PDF size in points (index 0 = page 1). */
 const pageSizesPt = ref<{ w: number; h: number }[]>([])
 /** Active page dimensions for stamping / overlay. */
@@ -214,9 +376,14 @@ watchEffect((onCleanup) => {
 let canvasRegionEl: HTMLElement | null = null
 
 onUnmounted(() => {
+  cleanupCanvasPanSession()
   if (persistTimer) {
     clearTimeout(persistTimer)
     persistTimer = null
+  }
+  if (penEditToastTimer) {
+    clearTimeout(penEditToastTimer)
+    penEditToastTimer = null
   }
   if (canvasRegionEl) {
     canvasRegionEl.removeEventListener('wheel', onCanvasWheelZoom)
@@ -1252,10 +1419,76 @@ onMounted(() => {
           class="canvas-region"
           :class="{
             'cursor-placement-mode': !!pdfBytes && awaitingClickToPlace,
+            'cursor-pan-mode': canvasPanMode && !!pdfBytes && !awaitingClickToPlace,
+            'cursor-pan-grabbing': canvasPanning && !!pdfBytes,
           }"
           @dragover.prevent
           @drop="onPdfDrop"
+          @pointerdown.capture="onCanvasPanPointerDownCapture"
         >
+          <div
+            v-if="pdfBytes"
+            class="canvas-float-taskbar"
+            role="toolbar"
+            aria-label="Canvas tools"
+          >
+            <button
+              type="button"
+              class="canvas-float-btn canvas-float-btn-quill"
+              :class="{ 'canvas-float-btn--active': penEditMode }"
+              :aria-pressed="penEditMode"
+              :title="penEditMode ? 'Edit mode on' : 'Edit mode off'"
+              @click="togglePenEditMode"
+            >
+              <span class="canvas-float-btn-ico" aria-hidden="true">
+                <!-- Feather quill + nib (feather + pen metaphor) -->
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M20.24 12.24a6 6 0 0 0-8.49-8.49L5 10.5V19h8.5z" />
+                  <line x1="16" y1="8" x2="2" y2="22" />
+                  <line x1="17.5" y1="15" x2="9" y2="15" />
+                  <path d="M2 22l3-3" />
+                </svg>
+              </span>
+              <span class="visually-hidden">Pen (feather) edit mode</span>
+            </button>
+            <button
+              type="button"
+              class="canvas-float-btn canvas-float-btn-hand"
+              :class="{ 'canvas-float-btn--active': canvasPanMode }"
+              :aria-pressed="canvasPanMode"
+              :title="canvasPanMode ? 'Pan mode: drag to scroll' : 'Select mode (click pages)'"
+              @click="toggleCanvasPanMode"
+            >
+              <span class="canvas-float-btn-ico" aria-hidden="true">
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="M18 11V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v0" />
+                  <path d="M14 10V4a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v2" />
+                  <path d="M10 10.5V6a2 2 0 0 0-2-2v0a2 2 0 0 0-2 2v8" />
+                  <path
+                    d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-2.2-4-5"
+                  />
+                </svg>
+              </span>
+              <span class="visually-hidden">Pan / scroll mode</span>
+            </button>
+          </div>
+
           <div
             v-if="!pdfBytes"
             class="empty-canvas"
@@ -1487,6 +1720,7 @@ onMounted(() => {
 
     <p v-if="error" class="toast-err">{{ error }}</p>
     <p v-else-if="successPath" class="toast-ok">{{ successPath }}</p>
+    <p v-else-if="penEditToast" class="toast-ok toast-pen-edit">{{ penEditToast }}</p>
 
     <p
       v-if="pdfBytes"
@@ -1867,6 +2101,7 @@ onMounted(() => {
 }
 
 .canvas-region {
+  position: relative;
   flex: 1;
   min-height: 0;
   overflow: auto;
@@ -1876,11 +2111,81 @@ onMounted(() => {
   background-image: linear-gradient(90deg, #e4e3e3 0%, #e7e6e6 12%, #e7e6e6 88%, #e4e3e3 100%);
 }
 
+.canvas-float-taskbar {
+  position: fixed;
+  left: max(14px, env(safe-area-inset-left, 0px));
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.96);
+  border: 1px solid #d2d0ce;
+  box-shadow:
+    0 2px 8px rgba(0, 0, 0, 0.08),
+    0 8px 24px rgba(0, 0, 0, 0.06);
+  pointer-events: auto;
+}
+
+.canvas-float-btn {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+  padding: 0;
+  border: 1px solid #c8c6c4;
+  border-radius: 10px;
+  background: #faf9f8;
+  color: #323130;
+  cursor: pointer;
+  transition: border-color 0.15s;
+}
+
+.canvas-float-btn:hover:not(.canvas-float-btn--active) {
+  background: #f3f2f1;
+  border-color: #a19f9d;
+}
+
+.canvas-float-btn:focus-visible {
+  outline: 2px solid #0078d4;
+  outline-offset: 2px;
+}
+
+.canvas-float-btn--active {
+  border: 2px solid #2e7d32;
+}
+
+.canvas-float-btn-ico {
+  display: flex;
+  width: 26px;
+  height: 26px;
+}
+
+.canvas-float-btn-ico svg {
+  width: 100%;
+  height: 100%;
+}
+
 .canvas-region.cursor-placement-mode {
   cursor:
     url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='28' height='28' viewBox='0 0 28 28'%3E%3Ccircle cx='14' cy='14' r='12' fill='none' stroke='%230078d4' stroke-width='2' opacity='0.35'/%3E%3Cpath stroke='%230078d4' stroke-width='2.5' stroke-linecap='round' d='M14 8v12M8 14h12'/%3E%3C/svg%3E")
       14 14,
     crosshair;
+}
+
+.canvas-region.cursor-pan-mode:not(.cursor-placement-mode) .page-sheet {
+  cursor: grab;
+}
+
+.canvas-region.cursor-pan-grabbing:not(.cursor-placement-mode) .page-sheet {
+  cursor: grabbing;
 }
 
 .page-stack {
@@ -1897,7 +2202,7 @@ onMounted(() => {
   position: relative;
   line-height: 0;
   margin-bottom: 28px;
-  cursor: pointer;
+  cursor: default;
   border-radius: 2px;
   transition: box-shadow 0.15s ease;
 }
@@ -2222,6 +2527,11 @@ onMounted(() => {
 .toast-ok {
   background: rgba(30, 90, 50, 0.95);
   color: #d8ffe8;
+}
+
+.toast-pen-edit {
+  background: rgba(27, 94, 32, 0.92);
+  color: #e8f5e9;
 }
 
 .visually-hidden {
