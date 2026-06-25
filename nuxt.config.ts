@@ -25,4 +25,10 @@ export default defineNuxtConfig({
       ],
     },
   },
+  // file:// URLs include absolute filesystem paths; hash routing avoids treating those paths as app routes.
+  router: {
+    options: {
+      hashMode: electronStatic,
+    },
+  },
 })

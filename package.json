@@ -40,6 +40,12 @@
       ".output/public/**/*",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": ".output/public",
+        "to": ".output/public"
+      }
+    ],
     "mac": {
       "category": "public.app-category.productivity",
       "icon": "build/icon.icns",

@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import * as pdfjs from 'pdfjs-dist'
-import { getPdfPageCount, stampPdfWithOverlays, type StampOverlayOp } from '~/utils/stampPdf'
+import {
+  getPdfInfo,
+  describePdfError,
+  stampPdfWithOverlays,
+  buildRasterizedPdf,
+  type StampOverlayOp,
+  type RasterPage,
+} from '~/utils/stampPdf'
 import { savePdfFile } from '~/utils/savePdf'
 import { displayRectToPdf } from '~/utils/stampLayout'
 import {
@@ -13,6 +20,12 @@ import {
 
 const RENDER_SCALE = 2
 
+/** Higher-DPI scale used when flattening a protected PDF to images for export. */
+const OUTPUT_RASTER_SCALE = 2.5
+
+/** Supersampling factor when rasterizing a text overlay, so it stays crisp. */
+const TEXT_RENDER_SCALE = 4
+
 const ZOOM_MIN = 0.25
 const ZOOM_MAX = 4
 
@@ -21,8 +34,10 @@ const pdfName = ref('')
 const pdfBytes = ref<ArrayBuffer | null>(null)
 const pageCount = ref(1)
 const pageIndex = ref(1)
+/** Source PDF is encrypted → pdf-lib can't edit it; export by flattening instead. */
+const pdfIsEncrypted = ref(false)
 
-const MAX_QUICK_IMAGES = 2
+const MAX_QUICK_IMAGES = 5
 
 type QuickImage = {
   id: string
@@ -32,6 +47,13 @@ type QuickImage = {
   w: number
   h: number
   rotationDeg: number
+  /** 'text' overlays are just an image rendered from typed text. */
+  kind: 'image' | 'text'
+  text?: string
+  /** Point size the text was rendered at (text overlays only). */
+  fontSizePt?: number
+  /** Apply a worn/distressed look to the rendered text. */
+  distressed?: boolean
 }
 
 type OverlayInstance = {
@@ -50,7 +72,7 @@ const quickImages = ref<QuickImage[]>([])
 const selectedQuickImageId = ref<string | null>(null)
 const overlays = ref<OverlayInstance[]>([])
 const activeOverlayId = ref<string | null>(null)
-const imagePickMode = ref<'primary' | 'second'>('primary')
+const imagePickMode = ref<'primary' | 'add'>('primary')
 
 function newId() {
   return typeof crypto !== 'undefined' && crypto.randomUUID
@@ -306,9 +328,9 @@ function onTriggerImagePicker() {
   imageInputRef.value?.click()
 }
 
-function onTriggerSecondImagePicker() {
+function onTriggerAddImagePicker() {
   if (quickImages.value.length >= MAX_QUICK_IMAGES) return
-  imagePickMode.value = 'second'
+  imagePickMode.value = 'add'
   imageInputRef.value?.click()
 }
 
@@ -353,7 +375,10 @@ function onPageSheetPlacementPointerDown(e: PointerEvent, pageNum: number) {
     if (r.width <= 0 || r.height <= 0 || cw <= 0 || ch <= 0) return
     const x = ((e.clientX - r.left) / r.width) * cw
     const y = ((e.clientY - r.top) / r.height) * ch
-    const { w, h } = defaultSizeForQuickOnCanvas(q, canvas)
+    const { w, h } =
+      q.kind === 'text'
+        ? textSizeOnCanvas(q, canvas, pageNum)
+        : defaultSizeForQuickOnCanvas(q, canvas)
     const inst: OverlayInstance = {
       id: newId(),
       pageIndex: pageNum,
@@ -470,6 +495,7 @@ async function hydrateQuickImageFromBuffer(
     w: dims.w,
     h: dims.h,
     rotationDeg: meta.rotationDeg,
+    kind: 'image',
   }
 }
 
@@ -522,6 +548,7 @@ async function loadOverlayFromAppStorage() {
         w: dims.w,
         h: dims.h,
         rotationDeg: st.rotationDeg,
+        kind: 'image',
       },
     ]
     selectedQuickImageId.value = id
@@ -575,11 +602,12 @@ async function onPdfPicked(files: FileList | null) {
   const buf = await f.arrayBuffer()
   pdfBytes.value = buf
   try {
-    const n = await getPdfPageCount(buf)
-    pageCount.value = Math.max(1, n)
+    const info = await getPdfInfo(buf)
+    pageCount.value = Math.max(1, info.pageCount)
+    pdfIsEncrypted.value = info.isEncrypted
     pageIndex.value = 1
-  } catch {
-    error.value = 'Could not read that PDF.'
+  } catch (e) {
+    error.value = describePdfError(e)
     pdfBytes.value = null
     pdfFile.value = null
     pdfName.value = ''
@@ -589,6 +617,248 @@ async function onPdfPicked(files: FileList | null) {
 function onPdfDrop(e: DragEvent) {
   e.preventDefault()
   onPdfPicked(e.dataTransfer?.files ?? null)
+}
+
+/** "Add / edit text" modal. */
+const textModalOpen = ref(false)
+const textModalMode = ref<'add' | 'edit'>('add')
+const textEditingId = ref<string | null>(null)
+const textDraft = ref('')
+const textFontSizePt = ref(24)
+const textDistressed = ref(true)
+
+function openTextModal() {
+  if (quickImages.value.length >= MAX_QUICK_IMAGES) return
+  error.value = ''
+  textModalMode.value = 'add'
+  textEditingId.value = null
+  textDraft.value = ''
+  textFontSizePt.value = 24
+  textDistressed.value = true
+  textModalOpen.value = true
+}
+
+function openEditTextModal(quickId: string) {
+  const q = quickById(quickId)
+  if (!q || q.kind !== 'text') return
+  error.value = ''
+  textModalMode.value = 'edit'
+  textEditingId.value = quickId
+  textDraft.value = q.text ?? ''
+  textFontSizePt.value = q.fontSizePt ?? 24
+  textDistressed.value = q.distressed !== false
+  selectedQuickImageId.value = quickId
+  textModalOpen.value = true
+}
+
+function closeTextModal() {
+  textModalOpen.value = false
+}
+
+/** Draw one line glyph-by-glyph with slight jitter/rotation for a worn feel. */
+function drawTextLine(
+  ctx: CanvasRenderingContext2D,
+  line: string,
+  x: number,
+  y: number,
+  fontPx: number,
+  distressed: boolean
+) {
+  if (!distressed) {
+    ctx.fillText(line, x, y)
+    return
+  }
+  let cx = x
+  for (const ch of line) {
+    const jx = (Math.random() - 0.5) * fontPx * 0.04
+    const jy = (Math.random() - 0.5) * fontPx * 0.06
+    const rot = (Math.random() - 0.5) * 0.05
+    ctx.save()
+    ctx.translate(cx + jx, y + jy)
+    ctx.rotate(rot)
+    ctx.fillText(ch, 0, 0)
+    ctx.restore()
+    cx += ctx.measureText(ch).width
+  }
+}
+
+/** Erode the rendered ink with speckles + scratches for a distressed stamp look. */
+function applyDistress(ctx: CanvasRenderingContext2D, W: number, H: number, fontPx: number) {
+  ctx.save()
+  ctx.globalCompositeOperation = 'destination-out'
+  ctx.fillStyle = '#000'
+  ctx.strokeStyle = '#000'
+  const speckles = Math.floor((W * H) / Math.max(60, fontPx * 5))
+  for (let i = 0; i < speckles; i++) {
+    const x = Math.random() * W
+    const y = Math.random() * H
+    const r = Math.random() * (fontPx * 0.05) + 0.4
+    ctx.globalAlpha = Math.random() * 0.5 + 0.15
+    ctx.beginPath()
+    ctx.arc(x, y, r, 0, Math.PI * 2)
+    ctx.fill()
+  }
+  const scratches = Math.max(2, Math.round(W / Math.max(1, fontPx * 2.5)))
+  ctx.lineCap = 'round'
+  for (let i = 0; i < scratches; i++) {
+    const x = Math.random() * W
+    const y = Math.random() * H
+    const len = Math.random() * fontPx * 1.4 + fontPx * 0.3
+    const ang = Math.random() * Math.PI
+    ctx.globalAlpha = Math.random() * 0.45 + 0.2
+    ctx.lineWidth = Math.random() * (fontPx * 0.03) + 0.5
+    ctx.beginPath()
+    ctx.moveTo(x, y)
+    ctx.lineTo(x + Math.cos(ang) * len, y + Math.sin(ang) * len)
+    ctx.stroke()
+  }
+  ctx.restore()
+}
+
+/** Rasterize typed text to a transparent PNG (black text, supersampled). */
+async function renderTextToImage(
+  text: string,
+  fontSizePt: number,
+  distressed: boolean
+): Promise<{ file: File; w: number; h: number }> {
+  const scale = TEXT_RENDER_SCALE
+  const fontPx = Math.max(1, fontSizePt) * scale
+  const lineHeight = fontPx * 1.3
+  const padX = fontPx * 0.2
+  const padY = fontPx * 0.2
+  const lines = text.replace(/\r\n?/g, '\n').split('\n')
+  const font = `${fontPx}px Helvetica, Arial, sans-serif`
+
+  const measure = document.createElement('canvas').getContext('2d')
+  if (!measure) throw new Error('Could not render text.')
+  measure.font = font
+  let maxW = 1
+  for (const line of lines) maxW = Math.max(maxW, measure.measureText(line).width)
+
+  const c = document.createElement('canvas')
+  c.width = Math.ceil(maxW + padX * 2)
+  c.height = Math.ceil(lineHeight * lines.length + padY * 2)
+  const ctx = c.getContext('2d')
+  if (!ctx) throw new Error('Could not render text.')
+  ctx.font = font
+  ctx.textBaseline = 'top'
+  ctx.fillStyle = '#000000'
+  lines.forEach((line, i) => drawTextLine(ctx, line, padX, padY + i * lineHeight, fontPx, distressed))
+  if (distressed) applyDistress(ctx, c.width, c.height, fontPx)
+
+  const blob = await new Promise<Blob | null>((resolve) =>
+    c.toBlob((b) => resolve(b), 'image/png')
+  )
+  if (!blob) throw new Error('Could not render text.')
+  const label = (lines[0] || 'text').slice(0, 24)
+  const file = new File([blob], `text-${label}.png`, { type: 'image/png' })
+  return { file, w: c.width, h: c.height }
+}
+
+async function updateTextOverlay(quickId: string, text: string, fontSizePt: number, distressed: boolean) {
+  const idx = quickImages.value.findIndex((q) => q.id === quickId)
+  if (idx < 0) return
+  const old = quickImages.value[idx]!
+  const { file, w, h } = await renderTextToImage(text, fontSizePt, distressed)
+  URL.revokeObjectURL(old.previewUrl)
+  const previewUrl = URL.createObjectURL(file)
+  quickImages.value[idx] = {
+    ...old,
+    file,
+    name: text,
+    previewUrl,
+    w,
+    h,
+    text,
+    fontSizePt,
+    distressed,
+  }
+  // Re-fit any placed instances to the new aspect ratio (keep width, fix height).
+  const aspect = h > 0 ? w / h : 1
+  if (overlays.value.some((o) => o.imageId === quickId)) {
+    pushUndoSnapshot()
+    overlays.value = overlays.value.map((o) =>
+      o.imageId === quickId ? { ...o, heightPx: o.widthPx / aspect } : o
+    )
+  }
+}
+
+async function confirmAddText() {
+  const text = textDraft.value.trim()
+  if (!text) return
+  const fontSizePt = textFontSizePt.value
+  const distressed = textDistressed.value
+  try {
+    if (textModalMode.value === 'edit' && textEditingId.value) {
+      await updateTextOverlay(textEditingId.value, text, fontSizePt, distressed)
+      closeTextModal()
+      return
+    }
+    if (quickImages.value.length >= MAX_QUICK_IMAGES) {
+      closeTextModal()
+      return
+    }
+    const { file, w, h } = await renderTextToImage(text, fontSizePt, distressed)
+    const id = newId()
+    const previewUrl = URL.createObjectURL(file)
+    quickImages.value.push({
+      id,
+      file,
+      name: text,
+      previewUrl,
+      w,
+      h,
+      rotationDeg: 0,
+      kind: 'text',
+      text,
+      fontSizePt,
+      distressed,
+    })
+    selectedQuickImageId.value = id
+    closeTextModal()
+    // If a PDF is open, arm one click to drop the text onto the page.
+    if (pdfBytes.value) awaitingClickToPlace.value = true
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : 'Could not add text.'
+  }
+}
+
+const selectedQuickIsText = computed(() => {
+  const q = selectedQuickImageId.value ? quickById(selectedQuickImageId.value) : null
+  return q?.kind === 'text'
+})
+
+function onCtxEditText() {
+  const id = selectedQuickImageId.value
+  closeThumbCtxMenu()
+  if (id) openEditTextModal(id)
+}
+
+/** Double-click a placed text overlay to edit its text. */
+function onOverlayDblClick(instId: string) {
+  const inst = overlays.value.find((o) => o.id === instId)
+  if (!inst) return
+  const q = quickById(inst.imageId)
+  if (q?.kind === 'text') openEditTextModal(q.id)
+}
+
+/** On-canvas size for a text overlay so it reads at its chosen point size. */
+function textSizeOnCanvas(q: QuickImage, canvas: HTMLCanvasElement, pageNum: number) {
+  const ch = canvas.clientHeight
+  const ph = pageSizesPt.value[pageNum - 1]?.h ?? 0
+  const aspect = q.h > 0 ? q.w / q.h : 1
+  if (ch <= 0 || ph <= 0) return defaultSizeForQuickOnCanvas(q, canvas)
+  // q.h is the rendered pixel height at fontSizePt * TEXT_RENDER_SCALE, so
+  // q.h / TEXT_RENDER_SCALE is the block height in points.
+  const blockHeightPt = q.h / TEXT_RENDER_SCALE
+  let h = blockHeightPt * (ch / ph)
+  let w = h * aspect
+  const maxW = canvas.clientWidth * 0.92
+  if (w > maxW) {
+    w = maxW
+    h = w / aspect
+  }
+  return { w, h }
 }
 
 async function addQuickImageFromFile(f: File) {
@@ -608,6 +878,7 @@ async function addQuickImageFromFile(f: File) {
     w: dims.w,
     h: dims.h,
     rotationDeg: 0,
+    kind: 'image',
   })
   selectedQuickImageId.value = id
 }
@@ -632,6 +903,7 @@ async function replaceQuickImageAt(id: string, f: File) {
     w: dims.w,
     h: dims.h,
     rotationDeg: old.rotationDeg,
+    kind: 'image',
   }
   overlays.value = overlays.value.filter((o) => o.imageId !== id)
 }
@@ -646,7 +918,7 @@ async function onImagePicked(files: FileList | null) {
     return
   }
   awaitingClickToPlace.value = false
-  if (imagePickMode.value === 'second') {
+  if (imagePickMode.value === 'add') {
     if (quickImages.value.length >= MAX_QUICK_IMAGES) return
     await addQuickImageFromFile(f)
     imagePickMode.value = 'primary'
@@ -748,6 +1020,7 @@ watch(pdfBytes, async (buf) => {
     zoom.value = 1
     awaitingClickToPlace.value = false
     overlays.value = []
+    pdfIsEncrypted.value = false
     clearHistoryStacks()
     return
   }
@@ -761,8 +1034,15 @@ watch(pdfBytes, async (buf) => {
     await loadPdfDocument()
     await nextTick()
     await renderAllPdfPages()
-  } catch {
-    error.value = 'Could not render PDF preview.'
+  } catch (e) {
+    error.value = describePdfError(e)
+    // Drop the file so the canvas returns to the "Open a PDF" empty state.
+    renderAbort = true
+    void pdfDocProxy?.destroy()
+    pdfDocProxy = null
+    pdfBytes.value = null
+    pdfFile.value = null
+    pdfName.value = ''
   }
 })
 
@@ -929,6 +1209,39 @@ function onResizePointerDown(
   bindWindowDrag()
 }
 
+/** Render every page to a high-DPI JPEG (pdf.js decrypts protected PDFs). */
+async function renderPagesToRaster(): Promise<RasterPage[]> {
+  if (!pdfDocProxy) throw new Error('PDF is not loaded yet.')
+  const pages: RasterPage[] = []
+  for (let p = 1; p <= pageCount.value; p++) {
+    const size = pageSizesPt.value[p - 1]
+    if (!size || size.w <= 0 || size.h <= 0) {
+      throw new Error('Preview is still rendering — try again in a moment.')
+    }
+    const page = await pdfDocProxy.getPage(p)
+    const viewport = page.getViewport({ scale: OUTPUT_RASTER_SCALE })
+    const c = document.createElement('canvas')
+    c.width = Math.ceil(viewport.width)
+    c.height = Math.ceil(viewport.height)
+    const ctx = c.getContext('2d')
+    if (!ctx) throw new Error('Could not render page for export.')
+    // JPEG has no alpha; paint white so transparent regions aren't black.
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, c.width, c.height)
+    await page.render({ canvasContext: ctx, viewport }).promise
+    const blob = await new Promise<Blob | null>((resolve) =>
+      c.toBlob((b) => resolve(b), 'image/jpeg', 0.92)
+    )
+    if (!blob) throw new Error('Could not render page for export.')
+    pages.push({
+      jpegBytes: new Uint8Array(await blob.arrayBuffer()),
+      widthPt: size.w,
+      heightPt: size.h,
+    })
+  }
+  return pages
+}
+
 async function buildPdf() {
   error.value = ''
   successPath.value = ''
@@ -983,7 +1296,12 @@ async function buildPdf() {
       error.value = 'Preview is not ready.'
       return
     }
-    const out = await stampPdfWithOverlays(pdfBytes.value, ops)
+    // pdf-lib can't decrypt protected PDFs, so flatten them (render pages via
+    // pdf.js, rebuild a fresh PDF) instead of editing in place. Plain PDFs keep
+    // the vector path with selectable text.
+    const out = pdfIsEncrypted.value
+      ? await buildRasterizedPdf(await renderPagesToRaster(), ops)
+      : await stampPdfWithOverlays(pdfBytes.value, ops)
     const base = pdfName.value.replace(/\.pdf$/i, '') || 'document'
     pendingSaveBytes.value = new Uint8Array(out)
     saveSuggestedName.value = `${base}-signed.pdf`
@@ -1057,6 +1375,11 @@ function deleteOverlayCanvasInstance() {
 
 function onUndoRedoKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
+    if (textModalOpen.value) {
+      e.preventDefault()
+      closeTextModal()
+      return
+    }
     if (saveModalOpen.value) {
       e.preventDefault()
       onSaveModalCancel()
@@ -1070,7 +1393,7 @@ function onUndoRedoKeydown(e: KeyboardEvent) {
   }
   const t = e.target as HTMLElement
   if (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable) return
-  if (saveModalOpen.value) return
+  if (saveModalOpen.value || textModalOpen.value) return
   if (thumbCtxMenuOpen.value || canvasCtxMenuOpen.value) return
   if ((e.ctrlKey || e.metaKey) && e.key === 'z' && !e.shiftKey) {
     e.preventDefault()
@@ -1130,9 +1453,9 @@ function rotateOverlayBy(delta: number) {
   closeThumbCtxMenu()
 }
 
-function onCtxAddSecondImage() {
+function onCtxAddImage() {
   closeThumbCtxMenu()
-  onTriggerSecondImagePicker()
+  onTriggerAddImagePicker()
 }
 
 function onCtxRemoveFromQuickPanel() {
@@ -1298,6 +1621,7 @@ onMounted(() => {
               transform: `translate(-50%, -50%) rotate(${inst.rotationDeg}deg)`,
             }"
             @click.stop
+            @dblclick.stop="onOverlayDblClick(inst.id)"
             @contextmenu.prevent.stop="onOverlayCanvasContextMenu($event, inst.id)"
           >
             <div
@@ -1408,11 +1732,13 @@ onMounted(() => {
       >
         <h3 class="image-panel-title">Overlay image</h3>
         <p v-if="isElectron" class="image-panel-hint">
-          Stored in app data. Click a thumbnail to highlight it, then click the PDF to place. Right-click an
-          overlay on the page to delete it. Undo / redo: Ctrl+Z, Ctrl+Y (⌘ on Mac).
+          Stored in app data. Click a thumbnail to highlight it, then click the PDF to place. Use
+          “Add another” to keep up to {{ MAX_QUICK_IMAGES }} signatures; right-click an overlay on the
+          page to delete it. Undo / redo: Ctrl+Z, Ctrl+Y (⌘ on Mac).
         </p>
         <p v-else class="image-panel-hint">
-          Choose a PNG, click a thumbnail to highlight it, then click the PDF to place it.
+          Choose a PNG, click a thumbnail to highlight it, then click the PDF to place it. Use
+          “Add another” to keep up to {{ MAX_QUICK_IMAGES }} signatures.
         </p>
 
         <input
@@ -1424,6 +1750,22 @@ onMounted(() => {
         >
         <button type="button" class="image-panel-btn" @click="onTriggerImagePicker">
           {{ quickImages.length === 0 ? 'Choose image…' : 'Replace selected…' }}
+        </button>
+        <button
+          v-if="quickImages.length > 0 && quickImages.length < MAX_QUICK_IMAGES"
+          type="button"
+          class="image-panel-btn image-panel-btn-add"
+          @click="onTriggerAddImagePicker"
+        >
+          + Add another…
+        </button>
+        <button
+          v-if="quickImages.length < MAX_QUICK_IMAGES"
+          type="button"
+          class="image-panel-btn image-panel-btn-add"
+          @click="openTextModal"
+        >
+          + Add text…
         </button>
 
         <div
@@ -1438,7 +1780,11 @@ onMounted(() => {
           @contextmenu="onImagePanelContextMenu"
         >
           <span v-if="quickImages.length === 0" class="image-panel-drop-muted">Drop image here</span>
-          <div v-else class="image-panel-thumb-row">
+          <div
+            v-else
+            class="image-panel-thumb-row"
+            :class="{ 'image-panel-thumb-row--multi': quickImages.length > 1 }"
+          >
             <button
               v-for="q in quickImages"
               :key="q.id"
@@ -1513,6 +1859,16 @@ onMounted(() => {
         :style="thumbCtxMenuStyle"
         @click.stop
       >
+        <li v-if="selectedQuickIsText" role="none">
+          <button
+            type="button"
+            class="thumb-ctx-item"
+            role="menuitem"
+            @click="onCtxEditText"
+          >
+            Edit text…
+          </button>
+        </li>
         <li role="none">
           <button
             type="button"
@@ -1538,9 +1894,9 @@ onMounted(() => {
             type="button"
             class="thumb-ctx-item"
             role="menuitem"
-            @click="onCtxAddSecondImage"
+            @click="onCtxAddImage"
           >
-            Add second overlay image…
+            Add another overlay image…
           </button>
         </li>
         <li role="none">
@@ -1587,6 +1943,64 @@ onMounted(() => {
 
     <Teleport to="body">
       <div
+        v-if="textModalOpen"
+        class="save-modal-backdrop"
+        @click.self="closeTextModal"
+      />
+      <div
+        v-if="textModalOpen"
+        class="save-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="text-modal-title"
+      >
+        <h2 id="text-modal-title" class="save-modal-title">
+          {{ textModalMode === 'edit' ? 'Edit text overlay' : 'Add text overlay' }}
+        </h2>
+        <p class="save-modal-prompt">Text</p>
+        <textarea
+          v-model="textDraft"
+          class="save-modal-input text-modal-textarea"
+          rows="2"
+          autofocus
+          placeholder="Type text to place on the PDF…"
+          @keydown.meta.enter.prevent="confirmAddText"
+          @keydown.ctrl.enter.prevent="confirmAddText"
+        />
+        <p class="save-modal-prompt">Size (pt)</p>
+        <input
+          v-model.number="textFontSizePt"
+          type="number"
+          min="6"
+          max="200"
+          class="save-modal-input"
+        >
+        <label class="text-modal-check">
+          <input v-model="textDistressed" type="checkbox">
+          <span>Worn / distressed look</span>
+        </label>
+        <div class="save-modal-actions">
+          <button type="button" class="save-modal-btn save-modal-btn-cancel" @click="closeTextModal">
+            Cancel
+          </button>
+          <button
+            type="button"
+            class="save-modal-btn save-modal-btn-ok"
+            :disabled="!textDraft.trim()"
+            @click="confirmAddText"
+          >
+            {{ textModalMode === 'edit' ? 'Save' : 'Add' }}
+          </button>
+        </div>
+        <p class="save-modal-hint">
+          The text is added as an overlay — click a PDF page to place it, then drag, resize, or rotate it
+          like a signature. Double-click a placed text overlay to edit it.
+        </p>
+      </div>
+    </Teleport>
+
+    <Teleport to="body">
+      <div
         v-if="saveModalOpen"
         class="save-modal-backdrop"
         @click.self="onSaveModalCancel"
@@ -1599,6 +2013,10 @@ onMounted(() => {
         aria-labelledby="save-modal-title"
       >
         <h2 id="save-modal-title" class="save-modal-title">Save signed PDF</h2>
+        <p v-if="pdfIsEncrypted" class="save-modal-note">
+          This PDF is protected, so it’s saved as a flattened image-based PDF — your signature is
+          applied, but the text in the original won’t be selectable.
+        </p>
         <p class="save-modal-prompt">Save as</p>
         <input
           v-model="saveSuggestedName"
@@ -1697,6 +2115,12 @@ onMounted(() => {
   border-color: #a8b0c0;
 }
 
+.image-panel-btn-add {
+  border-style: dashed;
+  color: #0067b8;
+  font-weight: 500;
+}
+
 .image-panel-drop {
   min-height: 120px;
   border: 2px dashed #c8c6c4;
@@ -1781,6 +2205,19 @@ onMounted(() => {
   height: auto;
   object-fit: contain;
   display: block;
+}
+
+/* With several saved signatures, shrink thumbnails so they tile in the panel. */
+.image-panel-thumb-row--multi .image-panel-thumb-slot {
+  max-width: 104px;
+}
+
+.image-panel-thumb-row--multi .image-panel-thumb-wrap {
+  max-height: 84px;
+}
+
+.image-panel-thumb-row--multi .image-panel-thumb {
+  max-height: 84px;
 }
 
 .image-panel-meta {
@@ -2298,6 +2735,17 @@ onMounted(() => {
   color: #1a1d26;
 }
 
+.save-modal-note {
+  margin: 0 0 12px;
+  padding: 8px 10px;
+  font-size: 0.78rem;
+  line-height: 1.4;
+  color: #6a4b00;
+  background: #fff4ce;
+  border: 1px solid #f2d98c;
+  border-radius: 6px;
+}
+
 .save-modal-prompt {
   margin: 0 0 6px;
   font-size: 0.82rem;
@@ -2312,6 +2760,28 @@ onMounted(() => {
   border: 1px solid #c8c6c4;
   border-radius: 6px;
   margin-bottom: 14px;
+}
+
+.text-modal-textarea {
+  resize: vertical;
+  min-height: 44px;
+  font-family: inherit;
+  line-height: 1.3;
+}
+
+.text-modal-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: -4px 0 14px;
+  font-size: 0.85rem;
+  color: #3a4050;
+  cursor: pointer;
+}
+
+.text-modal-check input {
+  width: 15px;
+  height: 15px;
 }
 
 .save-modal-actions {

@@ -2,6 +2,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { app, BrowserWindow, ipcMain, dialog } from 'electron'
 import fs from 'node:fs/promises'
+import fsSync from 'node:fs'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -16,7 +17,18 @@ async function ensureOverlayDir() {
 }
 
 function indexPath() {
-  return path.join(__dirname, '..', '.output', 'public', 'index.html')
+  const candidates = [
+    // Development / unpackaged execution.
+    path.join(__dirname, '..', '.output', 'public', 'index.html'),
+    // Packaged (asar) execution.
+    path.join(process.resourcesPath, 'app.asar', '.output', 'public', 'index.html'),
+    // Packaged with unpacked resources.
+    path.join(process.resourcesPath, 'app.asar.unpacked', '.output', 'public', 'index.html'),
+    // Fallback if assets are copied directly under resources.
+    path.join(process.resourcesPath, '.output', 'public', 'index.html'),
+  ]
+  const found = candidates.find((p) => fsSync.existsSync(p))
+  return found || candidates[0]
 }
 
 /** Prefer the Vite dev server when running unpackaged unless ELECTRON_USE_FILE=1 (after `nuxt generate`). */
