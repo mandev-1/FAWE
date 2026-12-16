@@ -8,15 +8,16 @@ import {
   type StampOverlayOp,
   type RasterPage,
 } from '~/utils/stampPdf'
-import { savePdfFile } from '~/utils/savePdf'
+import { downloadFile } from '~/utils/downloadFile'
 import { displayRectToPdf } from '~/utils/stampLayout'
-import {
-  clearOverlayAppStorage,
-  readOverlayFromApp,
-  writeOverlayToApp,
-  type OverlayPersistState,
-  type OverlayPersistStateV2,
-} from '~/utils/overlayStorage'
+import { overlayImageMime } from '~/utils/fileSniff'
+import { IndexedDbSessionStore } from '~/utils/session/IndexedDbSessionStore'
+import type { SavedDocumentState, SavedImage } from '~/utils/session/types'
+import { useSessionPersistence } from '~/composables/useSessionPersistence'
+import { removeBackground } from '~/utils/removeBackground'
+import { isXlsxFile, XLSX_MIME } from '~/utils/xlsx/layout'
+import { useXlsxDocument } from '~/composables/useXlsxDocument'
+import { useXlsxCellEditor } from '~/composables/useXlsxCellEditor'
 
 const RENDER_SCALE = 2
 
@@ -36,6 +37,22 @@ const pageCount = ref(1)
 const pageIndex = ref(1)
 /** Source PDF is encrypted → pdf-lib can't edit it; export by flattening instead. */
 const pdfIsEncrypted = ref(false)
+/**
+ * Open document type. For 'xlsx', pdfBytes/pdfName hold the workbook and each
+ * visible worksheet is one "page".
+ */
+const docKind = ref<'pdf' | 'xlsx'>('pdf')
+const xlsx = useXlsxDocument()
+const cellEditor = useXlsxCellEditor({
+  sheet: (i) => xlsx.sheet(i),
+  onCellChanged: (i) => {
+    const canvas = pageCanvasRefs.value[i + 1]
+    if (canvas) xlsx.render(i, canvas, RENDER_SCALE)
+  },
+  onError: (message) => {
+    error.value = message
+  },
+})
 
 const MAX_QUICK_IMAGES = 5
 
@@ -49,6 +66,8 @@ type QuickImage = {
   rotationDeg: number
   /** 'text' overlays are just an image rendered from typed text. */
   kind: 'image' | 'text'
+  /** Upload before automatic background removal (set only when removal changed the image). */
+  originalFile?: File
   text?: string
   /** Point size the text was rendered at (text overlays only). */
   fontSizePt?: number
@@ -107,14 +126,16 @@ const successPath = ref('')
 const zoom = ref(1)
 const zoomPercent = computed(() => Math.round(zoom.value * 100))
 
-const isElectron = computed(
-  () => typeof window !== 'undefined' && !!window.electronAPI?.isElectron
-)
-
-/** Avoid autosave while hydrating from disk. */
-const hydratingFromStorage = ref(false)
-
-let persistTimer: ReturnType<typeof setTimeout> | null = null
+const session = useSessionPersistence(new IndexedDbSessionStore(), {
+  onSaveError: (message) => {
+    error.value = message
+  },
+})
+/**
+ * Saved overlays / cell edits waiting for the restored document to render.
+ * While set, document state isn't saved (it would overwrite what's being restored).
+ */
+let restoringDocState: SavedDocumentState | null = null
 
 /** Undo/redo for canvas overlay instances only. */
 const UNDO_MAX = 200
@@ -236,10 +257,6 @@ watchEffect((onCleanup) => {
 let canvasRegionEl: HTMLElement | null = null
 
 onUnmounted(() => {
-  if (persistTimer) {
-    clearTimeout(persistTimer)
-    persistTimer = null
-  }
   if (canvasRegionEl) {
     canvasRegionEl.removeEventListener('wheel', onCanvasWheelZoom)
     canvasRegionEl.removeEventListener('touchstart', onPinchTouchStart)
@@ -353,6 +370,9 @@ function onImagePanelDropClick() {
   }
 }
 
+/** Set when a pointerdown placed an overlay, so the click that follows doesn't open a cell. */
+let swallowNextSheetClick = false
+
 function onPageSheetPlacementPointerDown(e: PointerEvent, pageNum: number) {
   if (!awaitingClickToPlace.value) return
   if (e.button !== 0) return
@@ -364,6 +384,7 @@ function onPageSheetPlacementPointerDown(e: PointerEvent, pageNum: number) {
   }
   e.preventDefault()
   e.stopPropagation()
+  swallowNextSheetClick = true
   pageIndex.value = pageNum
   void nextTick(() => {
     const canvas = pageCanvasRefs.value[pageNum]
@@ -421,45 +442,47 @@ function clampAllOverlays() {
   }
 }
 
-function schedulePersistOverlay() {
-  if (hydratingFromStorage.value || !isElectron.value) return
-  if (awaitingClickToPlace.value || !imagePlacedOnCanvas.value) return
-  if (persistTimer) clearTimeout(persistTimer)
-  persistTimer = setTimeout(() => {
-    persistTimer = null
-    void persistOverlayToDisk()
-  }, 450)
+async function imageDims(url: string) {
+  return new Promise<{ w: number; h: number }>((resolve, reject) => {
+    const img = new Image()
+    img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight })
+    img.onerror = () => reject(new Error('bad image'))
+    img.src = url
+  })
 }
 
-async function persistOverlayToDisk() {
-  if (awaitingClickToPlace.value || overlays.value.length === 0) return
-  if (!window.electronAPI?.writeOverlay || quickImages.value.length === 0) return
-  const imagesPayload: Array<{ fileName: string; bytes: Uint8Array }> = []
-  const stateImages: OverlayPersistStateV2['images'] = []
-  for (const q of quickImages.value) {
-    const ext = (q.name.match(/\.(\w+)$/i)?.[1] ?? 'png').toLowerCase()
-    const fname = `overlay-${q.id}.${ext}`
-    const buf = new Uint8Array(await q.file.arrayBuffer())
-    imagesPayload.push({ fileName: fname, bytes: buf })
-    stateImages.push({
-      key: q.id,
-      file: fname,
-      imageName: q.name,
-      imageExt: ext,
-      mime: q.file.type || 'image/png',
+// --- Local session (this device only) ---------------------------------------
+
+async function snapshotImages(): Promise<SavedImage[]> {
+  return Promise.all(
+    quickImages.value.map(async (q) => ({
+      id: q.id,
+      name: q.name,
+      mime: q.file.type,
+      bytes: await q.file.arrayBuffer(),
       rotationDeg: q.rotationDeg,
-    })
-  }
-  const instances: OverlayPersistStateV2['instances'] = []
+      kind: q.kind,
+      text: q.text,
+      fontSizePt: q.fontSizePt,
+      distressed: q.distressed,
+      original: q.originalFile
+        ? { mime: q.originalFile.type, bytes: await q.originalFile.arrayBuffer() }
+        : undefined,
+    }))
+  )
+}
+
+function snapshotDocumentState(): SavedDocumentState | null {
+  if (restoringDocState || !pdfBytes.value) return null
+  const saved: SavedDocumentState['overlays'] = []
   for (const inst of overlays.value) {
     const canvas = pageCanvasRefs.value[inst.pageIndex]
-    if (!canvas) continue
-    const cw = canvas.clientWidth
-    const ch = canvas.clientHeight
+    const cw = canvas?.clientWidth ?? 0
+    const ch = canvas?.clientHeight ?? 0
     if (cw <= 0 || ch <= 0) continue
-    instances.push({
-      imageKey: inst.imageId,
-      pageIndex: inst.pageIndex - 1,
+    saved.push({
+      imageId: inst.imageId,
+      pageIndex: inst.pageIndex,
       normCx: inst.centerX / cw,
       normCy: inst.centerY / ch,
       normW: inst.widthPx / cw,
@@ -467,103 +490,96 @@ async function persistOverlayToDisk() {
       rotationDeg: inst.rotationDeg,
     })
   }
-  const state: OverlayPersistStateV2 = {
-    version: 2,
-    images: stateImages,
-    instances,
-  }
-  await writeOverlayToApp({ state, images: imagesPayload })
+  return { overlays: saved, cellEdits: cellEditor.snapshot() }
 }
 
-async function hydrateQuickImageFromBuffer(
-  meta: OverlayPersistStateV2['images'][0],
-  ab: ArrayBuffer
-): Promise<QuickImage> {
-  const file = new File([ab], meta.imageName, { type: meta.mime || 'image/png' })
+async function quickImageFromSaved(s: SavedImage): Promise<QuickImage> {
+  const file = new File([s.bytes], s.name, { type: s.mime })
   const previewUrl = URL.createObjectURL(file)
-  const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
-    const img = new Image()
-    img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight })
-    img.onerror = () => reject(new Error('bad image'))
-    img.src = previewUrl
-  })
-  return {
-    id: meta.key,
-    file,
-    name: meta.imageName,
-    previewUrl,
-    w: dims.w,
-    h: dims.h,
-    rotationDeg: meta.rotationDeg,
-    kind: 'image',
+  try {
+    const dims = await imageDims(previewUrl)
+    return {
+      id: s.id,
+      file,
+      name: s.name,
+      previewUrl,
+      w: dims.w,
+      h: dims.h,
+      rotationDeg: s.rotationDeg,
+      kind: s.kind,
+      text: s.text,
+      fontSizePt: s.fontSizePt,
+      distressed: s.distressed,
+      originalFile: s.original
+        ? new File([s.original.bytes], s.name, { type: s.original.mime })
+        : undefined,
+    }
+  } catch (e) {
+    URL.revokeObjectURL(previewUrl)
+    throw e
   }
 }
 
-async function loadOverlayFromAppStorage() {
-  if (!window.electronAPI?.readOverlay) return
-  awaitingClickToPlace.value = false
-  overlays.value = []
-  hydratingFromStorage.value = true
-  try {
-    const { image, state, imageBuffers } = await readOverlayFromApp()
-    if (!state) return
-
-    if (state.version === 2 && imageBuffers && Array.isArray(state.images)) {
-      const list: QuickImage[] = []
-      for (const meta of state.images) {
-        const ab = imageBuffers[meta.file]
-        if (!ab) continue
-        try {
-          list.push(await hydrateQuickImageFromBuffer(meta, ab))
-        } catch {
-          /* skip bad entry */
-        }
-      }
-      if (list.length === 0) return
-      quickImages.value = list
-      selectedQuickImageId.value = list[0]!.id
-      overlays.value = []
-      clearHistoryStacks()
-      return
-    }
-
-    if (state.version !== 1 || !image) return
-    const st = state as OverlayPersistState
-    const mime = st.mime || 'image/png'
-    const file = new File([image], st.imageName || 'signature.png', { type: mime })
-    const id = newId()
-    const previewUrl = URL.createObjectURL(file)
-    const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
-      const img = new Image()
-      img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight })
-      img.onerror = () => reject(new Error('bad image'))
-      img.src = previewUrl
-    })
-    quickImages.value = [
-      {
-        id,
-        file,
-        name: file.name,
-        previewUrl,
-        w: dims.w,
-        h: dims.h,
-        rotationDeg: st.rotationDeg,
-        kind: 'image',
-      },
-    ]
-    selectedQuickImageId.value = id
-    overlays.value = []
-    clearHistoryStacks()
-  } finally {
-    hydratingFromStorage.value = false
+/** Bring back the images, document and work saved on this device last time. */
+async function restoreSession() {
+  const saved = await session.load()
+  if (!saved) return
+  const restored = await Promise.allSettled(saved.images.map(quickImageFromSaved))
+  const list = restored.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))
+  if (list.length > 0 && quickImages.value.length === 0) {
+    quickImages.value = list
+    selectedQuickImageId.value = list[0]!.id
   }
+  if (saved.document && !pdfBytes.value) {
+    restoringDocState = saved.documentState
+    const type = saved.document.kind === 'pdf' ? 'application/pdf' : XLSX_MIME
+    const file = new File([saved.document.bytes], saved.document.name, { type })
+    await onPdfPicked([file], { persist: false })
+    if (!pdfBytes.value) restoringDocState = null
+  }
+}
+
+/** Put saved overlays back once the restored document's pages have their size. */
+function applyRestoredDocState() {
+  const state = restoringDocState
+  restoringDocState = null
+  if (!state) return
+  const restored: OverlayInstance[] = []
+  for (const o of state.overlays) {
+    const canvas = pageCanvasRefs.value[o.pageIndex]
+    if (!canvas || !quickById(o.imageId)) continue
+    const cw = canvas.clientWidth
+    const ch = canvas.clientHeight
+    restored.push({
+      id: newId(),
+      pageIndex: o.pageIndex,
+      imageId: o.imageId,
+      centerX: o.normCx * cw,
+      centerY: o.normCy * ch,
+      widthPx: o.normW * cw,
+      heightPx: o.normH * ch,
+      rotationDeg: o.rotationDeg,
+    })
+  }
+  overlays.value = restored
+  clampAllOverlays()
+}
+
+/** "Forget" button: erase everything saved on this device and start fresh. */
+async function forgetSavedData() {
+  if (!window.confirm('Delete the signatures and document saved in this browser? This can’t be undone.')) {
+    return
+  }
+  await session.forget()
+  restoringDocState = null
+  pdfBytes.value = null
+  pdfFile.value = null
+  pdfName.value = ''
+  await clearOverlayImage()
+  successPath.value = 'Saved data deleted from this browser.'
 }
 
 async function clearOverlayImage() {
-  if (persistTimer) {
-    clearTimeout(persistTimer)
-    persistTimer = null
-  }
   error.value = ''
   awaitingClickToPlace.value = false
   overlays.value = []
@@ -572,7 +588,6 @@ async function clearOverlayImage() {
   for (const q of quickImages.value) URL.revokeObjectURL(q.previewUrl)
   quickImages.value = []
   clearHistoryStacks()
-  await clearOverlayAppStorage()
 }
 
 function removeQuickImage(id: string) {
@@ -588,15 +603,21 @@ function removeQuickImage(id: string) {
   if (quickImages.value.length === 0) activeOverlayId.value = null
 }
 
-async function onPdfPicked(files: FileList | null) {
+/** Open a PDF or workbook. `persist: false` when reopening the saved one. */
+async function onPdfPicked(files: ArrayLike<File> | null, { persist = true } = {}) {
   const f = files?.[0]
   error.value = ''
   successPath.value = ''
   if (!f) return
-  if (f.type !== 'application/pdf' && !f.name.toLowerCase().endsWith('.pdf')) {
-    error.value = 'Please choose a PDF file.'
+  if (isXlsxFile(f)) {
+    await openXlsx(f, persist)
     return
   }
+  if (f.type !== 'application/pdf' && !f.name.toLowerCase().endsWith('.pdf')) {
+    error.value = 'Please choose a PDF or Excel (.xlsx) file.'
+    return
+  }
+  docKind.value = 'pdf'
   pdfFile.value = f
   pdfName.value = f.name
   const buf = await f.arrayBuffer()
@@ -606,12 +627,61 @@ async function onPdfPicked(files: FileList | null) {
     pageCount.value = Math.max(1, info.pageCount)
     pdfIsEncrypted.value = info.isEncrypted
     pageIndex.value = 1
+    if (persist) void session.saveDocument({ kind: 'pdf', name: f.name, bytes: buf })
   } catch (e) {
     error.value = describePdfError(e)
     pdfBytes.value = null
     pdfFile.value = null
     pdfName.value = ''
   }
+}
+
+async function openXlsx(f: File, persist: boolean) {
+  const buf = await f.arrayBuffer()
+  try {
+    if ((await xlsx.load(buf)) === 'empty') {
+      error.value = 'This workbook has no visible worksheets.'
+      return
+    }
+  } catch {
+    error.value =
+      'Could not read this Excel file. Password-protected workbooks and old .xls files are not supported.'
+    return
+  }
+  cellEditor.reset()
+  if (restoringDocState) cellEditor.restore(restoringDocState.cellEdits)
+  if (persist) void session.saveDocument({ kind: 'xlsx', name: f.name, bytes: buf })
+  docKind.value = 'xlsx'
+  pdfIsEncrypted.value = false
+  pdfFile.value = f
+  pdfName.value = f.name
+  pageCount.value = xlsx.sheetNames.value.length
+  pageIndex.value = 1
+  pdfBytes.value = buf
+}
+
+async function renderAllXlsxSheets() {
+  renderAbort = false
+  const n = xlsx.sheetNames.value.length
+  pageSizesPt.value = new Array(n)
+
+  await nextTick()
+  await nextTick()
+  await new Promise<void>((r) => requestAnimationFrame(() => r()))
+
+  for (let p = 1; p <= n; p++) {
+    if (renderAbort) return
+    const canvas = pageCanvasRefs.value[p]
+    const size = canvas ? xlsx.render(p - 1, canvas, RENDER_SCALE) : null
+    if (size) pageSizesPt.value[p - 1] = size
+  }
+
+  syncActivePageSize()
+  await nextTick()
+  requestAnimationFrame(() => {
+    if (awaitingClickToPlace.value) return
+    clampAllOverlays()
+  })
 }
 
 function onPdfDrop(e: DragEvent) {
@@ -828,6 +898,11 @@ const selectedQuickIsText = computed(() => {
   return q?.kind === 'text'
 })
 
+const selectedQuickHasOriginal = computed(() => {
+  const q = selectedQuickImageId.value ? quickById(selectedQuickImageId.value) : null
+  return !!q?.originalFile
+})
+
 function onCtxEditText() {
   const id = selectedQuickImageId.value
   closeThumbCtxMenu()
@@ -861,9 +936,21 @@ function textSizeOnCanvas(q: QuickImage, canvas: HTMLCanvasElement, pageNum: num
   return { w, h }
 }
 
+/** Run automatic background removal on an upload; falls back to the original file. */
+async function withBackgroundRemoved(f: File): Promise<{ file: File; originalFile?: File }> {
+  try {
+    const res = await removeBackground(f)
+    if (res.status === 'removed') return { file: res.file, originalFile: f }
+  } catch {
+    /* keep original */
+  }
+  return { file: f }
+}
+
 async function addQuickImageFromFile(f: File) {
   const id = newId()
-  const previewUrl = URL.createObjectURL(f)
+  const { file, originalFile } = await withBackgroundRemoved(f)
+  const previewUrl = URL.createObjectURL(file)
   const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
     const img = new Image()
     img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight })
@@ -872,13 +959,14 @@ async function addQuickImageFromFile(f: File) {
   })
   quickImages.value.push({
     id,
-    file: f,
+    file,
     name: f.name,
     previewUrl,
     w: dims.w,
     h: dims.h,
     rotationDeg: 0,
     kind: 'image',
+    originalFile,
   })
   selectedQuickImageId.value = id
 }
@@ -887,8 +975,9 @@ async function replaceQuickImageAt(id: string, f: File) {
   const idx = quickImages.value.findIndex((q) => q.id === id)
   if (idx < 0) return
   const old = quickImages.value[idx]!
+  const { file, originalFile } = await withBackgroundRemoved(f)
   URL.revokeObjectURL(old.previewUrl)
-  const previewUrl = URL.createObjectURL(f)
+  const previewUrl = URL.createObjectURL(file)
   const dims = await new Promise<{ w: number; h: number }>((resolve, reject) => {
     const img = new Image()
     img.onload = () => resolve({ w: img.naturalWidth, h: img.naturalHeight })
@@ -897,24 +986,60 @@ async function replaceQuickImageAt(id: string, f: File) {
   })
   quickImages.value[idx] = {
     id: old.id,
-    file: f,
+    file,
     name: f.name,
     previewUrl,
     w: dims.w,
     h: dims.h,
     rotationDeg: old.rotationDeg,
     kind: 'image',
+    originalFile,
   }
   overlays.value = overlays.value.filter((o) => o.imageId !== id)
 }
 
+/** Context menu: swap between the keyed-out image and the original upload. */
+async function onCtxToggleBackground() {
+  closeThumbCtxMenu()
+  const id = selectedQuickImageId.value
+  const q = id ? quickById(id) : null
+  if (!q || q.kind !== 'image') return
+  let next: File
+  if (q.originalFile) {
+    next = q.originalFile
+    q.originalFile = undefined
+  } else {
+    const res = await removeBackground(q.file).catch(() => null)
+    if (res?.status !== 'removed') {
+      error.value =
+        res?.reason === 'already-transparent'
+          ? 'This image already has a transparent background.'
+          : 'Could not detect a plain background to remove.'
+      return
+    }
+    q.originalFile = q.file
+    next = res.file
+  }
+  URL.revokeObjectURL(q.previewUrl)
+  q.file = next
+  q.previewUrl = URL.createObjectURL(next)
+}
+
+/** The upload as a File typed by its real content, or null if it isn't PNG/JPEG/WebP. */
+async function asOverlayImage(f: File): Promise<File | null> {
+  const mime = await overlayImageMime(f)
+  if (!mime) return null
+  return f.type === mime ? f : new File([f], f.name, { type: mime })
+}
+
 async function onImagePicked(files: FileList | null) {
-  const f = files?.[0]
+  const picked = files?.[0]
   error.value = ''
   successPath.value = ''
-  if (!f) return
-  if (!f.type.startsWith('image/')) {
-    error.value = 'Please choose an image (PNG with transparency works best).'
+  if (!picked) return
+  const f = await asOverlayImage(picked)
+  if (!f) {
+    error.value = 'Please choose a PNG, JPEG or WebP image (PNG with transparency works best).'
     return
   }
   awaitingClickToPlace.value = false
@@ -934,8 +1059,12 @@ async function onImagePicked(files: FileList | null) {
 
 async function onImageDrop(e: DragEvent) {
   e.preventDefault()
-  const f = e.dataTransfer?.files?.[0]
-  if (!f || !f.type.startsWith('image/')) return
+  const dropped = e.dataTransfer?.files?.[0]
+  const f = dropped ? await asOverlayImage(dropped) : null
+  if (!f) {
+    if (dropped) error.value = 'Please drop a PNG, JPEG or WebP image.'
+    return
+  }
   error.value = ''
   successPath.value = ''
   imagePickMode.value = 'primary'
@@ -958,7 +1087,8 @@ async function loadPdfDocument() {
   const buf = pdfBytes.value
   if (!buf) return
 
-  const loadingTask = pdfjs.getDocument({ data: new Uint8Array(buf.slice(0)) })
+  // No eval-based font rendering: a crafted PDF must never be able to run script.
+  const loadingTask = pdfjs.getDocument({ data: new Uint8Array(buf.slice(0)), isEvalSupported: false })
   pdfDocProxy = await loadingTask.promise
 }
 
@@ -1021,6 +1151,10 @@ watch(pdfBytes, async (buf) => {
     awaitingClickToPlace.value = false
     overlays.value = []
     pdfIsEncrypted.value = false
+    xlsx.reset()
+    cellEditor.reset()
+    docKind.value = 'pdf'
+    restoringDocState = null
     clearHistoryStacks()
     return
   }
@@ -1031,12 +1165,24 @@ watch(pdfBytes, async (buf) => {
   await nextTick()
   await new Promise<void>((r) => requestAnimationFrame(() => requestAnimationFrame(() => r())))
   try {
-    await loadPdfDocument()
-    await nextTick()
-    await renderAllPdfPages()
+    if (docKind.value === 'xlsx') {
+      renderAbort = true
+      void pdfDocProxy?.destroy()
+      pdfDocProxy = null
+      await renderAllXlsxSheets()
+    } else {
+      await loadPdfDocument()
+      await nextTick()
+      await renderAllPdfPages()
+    }
+    applyRestoredDocState()
   } catch (e) {
-    error.value = describePdfError(e)
+    error.value =
+      docKind.value === 'xlsx'
+        ? 'Could not render this workbook.'
+        : describePdfError(e)
     // Drop the file so the canvas returns to the "Open a PDF" empty state.
+    restoringDocState = null
     renderAbort = true
     void pdfDocProxy?.destroy()
     pdfDocProxy = null
@@ -1063,11 +1209,11 @@ watch([pageSizePt, quickImages], () => {
   })
 })
 
+watch(quickImages, () => session.scheduleImages(snapshotImages), { deep: true })
+
 watch(
-  [overlays, quickImages],
-  () => {
-    schedulePersistOverlay()
-  },
+  [overlays, () => cellEditor.editCount.value],
+  () => session.scheduleDocumentState(snapshotDocumentState),
   { deep: true }
 )
 
@@ -1245,6 +1391,10 @@ async function renderPagesToRaster(): Promise<RasterPage[]> {
 async function buildPdf() {
   error.value = ''
   successPath.value = ''
+  if (docKind.value === 'xlsx') {
+    await buildXlsx()
+    return
+  }
   if (!pdfBytes.value || quickImages.value.length === 0) {
     error.value = 'Add a PDF and an image first.'
     return
@@ -1313,37 +1463,104 @@ async function buildPdf() {
   }
 }
 
+const canSave = computed(() => {
+  if (busy.value || saveModalOpen.value || !pdfBytes.value || awaitingClickToPlace.value) return false
+  if (docKind.value === 'xlsx') {
+    return imagePlacedOnCanvas.value || cellEditor.editCount.value > 0 || !!cellEditor.editing.value
+  }
+  return quickImages.value.length > 0 && imagePlacedOnCanvas.value
+})
+
+/** Workbook export: cell edits + placed overlays, written into the original file. */
+async function buildXlsx() {
+  const workbook = pdfBytes.value
+  if (!workbook) return
+  cellEditor.commit()
+  if (awaitingClickToPlace.value) {
+    error.value = 'Click the sheet to finish placing the image, or click a thumbnail again to cancel arming.'
+    return
+  }
+  const placements = overlays.value.flatMap((inst) => {
+    const q = quickById(inst.imageId)
+    if (!q) return []
+    return [{
+      sheetIndex: inst.pageIndex - 1,
+      imageKey: inst.imageId,
+      image: q.file,
+      centerX: inst.centerX,
+      centerY: inst.centerY,
+      widthPx: inst.widthPx,
+      heightPx: inst.heightPx,
+      rotationDeg: inst.rotationDeg,
+    }]
+  })
+  const edits = [
+    ...cellEditor.toXlsxEdits(),
+    ...xlsx.imageEdits(placements, (i) => pageCanvasRefs.value[i + 1] ?? null),
+  ]
+  if (edits.length === 0) {
+    error.value = 'Click a cell to fill it in, or place a signature on the sheet.'
+    return
+  }
+  busy.value = true
+  try {
+    const out = await xlsx.exportWith(workbook, edits)
+    const base = pdfName.value.replace(/\.xlsx$/i, '') || 'workbook'
+    pendingSaveBytes.value = out
+    saveSuggestedName.value = `${base}-signed.xlsx`
+    saveModalOpen.value = true
+  } catch (e) {
+    error.value = e instanceof Error ? e.message : 'Something went wrong.'
+  } finally {
+    busy.value = false
+  }
+}
+
+/** Click selects the page; on a worksheet it also starts editing the clicked cell. */
+function onPageSheetClick(e: MouseEvent, pageNum: number) {
+  pageIndex.value = pageNum
+  if (swallowNextSheetClick) {
+    swallowNextSheetClick = false
+    return
+  }
+  if (docKind.value !== 'xlsx' || awaitingClickToPlace.value) return
+  const canvas = pageCanvasRefs.value[pageNum]
+  if (!canvas) return
+  const { x, y } = stageCoordsForPage(pageNum, e)
+  const cell = xlsx.cellAtScreen(pageNum - 1, canvas, x, y)
+  if (!cell) return
+  error.value = ''
+  cellEditor.begin(pageNum - 1, cell.row, cell.col)
+}
+
+/** Screen geometry of the open cell editor (only one can be open). */
+const cellEditorView = computed(() => {
+  const cur = cellEditor.editing.value
+  const pageNum = cur ? cur.sheetIndex + 1 : 0
+  const canvas = pageCanvasRefs.value[pageNum]
+  if (!cur || !canvas) return null
+  const k = xlsx.sheetPxPerScreenPx(cur.sheetIndex, canvas) || 1
+  return {
+    pageNum,
+    key: `${cur.sheetIndex}:${cur.row}:${cur.col}`,
+    rect: xlsx.sheetRectToScreen(cur.sheetIndex, canvas, cur.rect),
+    fontPx: (cur.fontPt * 96) / 72 / k,
+  }
+})
+
 function onSaveModalCancel() {
   saveModalOpen.value = false
   pendingSaveBytes.value = null
 }
 
-async function onSaveModalOk() {
+function onSaveModalOk() {
   if (!pendingSaveBytes.value) return
   const bytes = pendingSaveBytes.value
   const name = saveSuggestedName.value.trim() || 'document-signed.pdf'
   saveModalOpen.value = false
   pendingSaveBytes.value = null
-  try {
-    const saved = await savePdfFile(bytes, name, { saveMode: 'ok' })
-    successPath.value = typeof saved === 'string' ? saved : 'Saved.'
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : 'Something went wrong.'
-  }
-}
-
-async function onSaveModalRename() {
-  if (!pendingSaveBytes.value) return
-  const bytes = pendingSaveBytes.value
-  const name = saveSuggestedName.value.trim() || 'document-signed.pdf'
-  saveModalOpen.value = false
-  pendingSaveBytes.value = null
-  try {
-    const saved = await savePdfFile(bytes, name, { saveMode: 'rename' })
-    successPath.value = typeof saved === 'string' ? saved : 'Saved.'
-  } catch (e) {
-    error.value = e instanceof Error ? e.message : 'Something went wrong.'
-  }
+  downloadFile(bytes, name)
+  successPath.value = `Downloaded ${name}`
 }
 
 function onOverlayCanvasContextMenu(e: MouseEvent, instId: string) {
@@ -1418,6 +1635,36 @@ const canvasRegionRef = ref<HTMLElement | null>(null)
 const thumbCtxMenuOpen = ref(false)
 const thumbCtxMenuX = ref(0)
 const thumbCtxMenuY = ref(0)
+
+const DEFAULT_DOC_ACCEPT =
+  'application/pdf,.pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.xlsx'
+
+/** Header badge: what the user is working on right now (hidden without a file). */
+const docLabel = computed(() => {
+  if (!pdfBytes.value) return null
+  if (docKind.value === 'xlsx') {
+    const sheets = pageCount.value
+    return `XLSX · ${sheets} ${sheets === 1 ? 'LIST' : sheets < 5 ? 'LISTY' : 'LISTŮ'}`
+  }
+  const pages = pageCount.value
+  return `PDF · ${pages} ${pages === 1 ? 'STRANA' : pages < 5 ? 'STRANY' : 'STRAN'}`
+})
+
+/** PDF / EXCEL header buttons open the document picker with a matching filter. */
+function openDocPicker(kind: 'pdf' | 'xlsx') {
+  const input = pdfInputRef.value
+  if (!input) return
+  input.accept =
+    kind === 'pdf'
+      ? 'application/pdf,.pdf'
+      : 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.xlsx'
+  input.click()
+  // Restore the combined filter once the file dialog has read it.
+  window.setTimeout(() => {
+    input.accept = DEFAULT_DOC_ACCEPT
+  }, 1000)
+}
+
 
 const thumbCtxMenuStyle = computed(() => {
   const pad = 8
@@ -1553,7 +1800,7 @@ function onPinchTouchEnd(e: TouchEvent) {
 
 onMounted(() => {
   window.addEventListener('keydown', onUndoRedoKeydown)
-  void loadOverlayFromAppStorage()
+  void restoreSession()
   void nextTick(() => {
     canvasRegionEl = canvasRegionRef.value
     if (!canvasRegionEl) return
@@ -1568,6 +1815,13 @@ onMounted(() => {
 
 <template>
   <div class="word-shell">
+    <FaweHeader
+      :doc-label="docLabel"
+      @home="zoomReset"
+      @open-pdf="openDocPicker('pdf')"
+      @open-xlsx="openDocPicker('xlsx')"
+      @forget="forgetSavedData"
+    />
     <div class="main-work">
       <div class="main-column">
         <div
@@ -1584,12 +1838,12 @@ onMounted(() => {
             class="empty-canvas"
             role="button"
             tabindex="0"
-            aria-label="Open a PDF file"
+            aria-label="Open a PDF or Excel file"
             @click="pdfInputRef?.click()"
             @keydown.enter.prevent="pdfInputRef?.click()"
             @keydown.space.prevent="pdfInputRef?.click()"
           >
-            <p class="empty-title">Open a PDF</p>
+            <p class="empty-title">Open a PDF or Excel file</p>
             <p class="empty-hint">Click or drop a file here, or use the tray below.</p>
           </div>
 
@@ -1599,14 +1853,25 @@ onMounted(() => {
           v-for="p in pageNumbers"
           :key="p"
           class="page-sheet"
-          :class="{ active: p === pageIndex }"
+          :class="{ active: p === pageIndex, 'page-sheet--cells': docKind === 'xlsx' }"
           :ref="(el) => setPageSheetRef(p, el)"
-          @click="pageIndex = p"
+          @click="onPageSheetClick($event, p)"
           @pointerdown.capture="onPageSheetPlacementPointerDown($event, p)"
         >
           <canvas
             class="page-canvas"
             :ref="(el) => setPageCanvasRef(p, el)"
+          />
+
+          <CellEditor
+            v-if="cellEditorView?.pageNum === p && cellEditor.editing.value"
+            v-model="cellEditor.editing.value.draft"
+            :cell-key="cellEditorView.key"
+            :rect="cellEditorView.rect"
+            :font-px="cellEditorView.fontPx"
+            :wrap="cellEditor.editing.value.wrapText"
+            @commit="cellEditor.commit"
+            @cancel="cellEditor.cancel"
           />
 
           <div
@@ -1685,12 +1950,12 @@ onMounted(() => {
           ref="pdfInputRef"
           type="file"
           class="visually-hidden"
-          accept="application/pdf,.pdf"
+          accept="application/pdf,.pdf,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.xlsx"
           @change="onPdfPicked(($event.target as HTMLInputElement).files)"
         >
-        <button type="button" class="tray-btn" title="Open PDF" @click="pdfInputRef?.click()">
+        <button type="button" class="tray-btn" title="Open PDF or XLSX" @click="pdfInputRef?.click()">
           <span class="tray-ico ico-doc" aria-hidden="true" />
-          <span class="tray-label">PDF</span>
+          <span class="tray-label">Open</span>
         </button>
       </div>
 
@@ -1715,10 +1980,10 @@ onMounted(() => {
         <button
           type="button"
           class="tray-btn tray-btn-primary"
-          :disabled="busy || saveModalOpen || !pdfBytes || quickImages.length === 0 || awaitingClickToPlace || !imagePlacedOnCanvas"
+          :disabled="!canSave"
           @click="buildPdf"
         >
-          {{ busy ? 'Saving…' : 'Save PDF' }}
+          {{ busy ? 'Saving…' : docKind === 'xlsx' ? 'Save XLSX' : 'Save PDF' }}
         </button>
       </div>
         </aside>
@@ -1731,14 +1996,18 @@ onMounted(() => {
         @drop="onImageDrop"
       >
         <h3 class="image-panel-title">Overlay image</h3>
-        <p v-if="isElectron" class="image-panel-hint">
-          Stored in app data. Click a thumbnail to highlight it, then click the PDF to place. Use
-          “Add another” to keep up to {{ MAX_QUICK_IMAGES }} signatures; right-click an overlay on the
-          page to delete it. Undo / redo: Ctrl+Z, Ctrl+Y (⌘ on Mac).
-        </p>
-        <p v-else class="image-panel-hint">
-          Choose a PNG, click a thumbnail to highlight it, then click the PDF to place it. Use
+        <p class="image-panel-hint">
+          Choose an image — a plain background is removed automatically (right-click to restore).
+          Click a thumbnail to highlight it, then click the PDF to place it. Use
           “Add another” to keep up to {{ MAX_QUICK_IMAGES }} signatures.
+        </p>
+
+        <p class="image-panel-privacy">
+          Your signatures and last document are kept only in this browser, on this device — never
+          uploaded, and encrypted at rest (AES-256-GCM with an ML-KEM-768 post-quantum key wrap).
+          <button type="button" class="image-panel-forget" @click="forgetSavedData">
+            Forget saved data
+          </button>
         </p>
 
         <input
@@ -1840,7 +2109,12 @@ onMounted(() => {
       role="status"
       aria-live="polite"
     >
-      Page {{ pageIndex }}<template v-if="pageCount > 1"> of {{ pageCount }}</template>
+      <template v-if="docKind === 'xlsx'">
+        Sheet: {{ xlsx.sheetNames.value[pageIndex - 1] }} · click a cell to type
+      </template>
+      <template v-else>
+        Page {{ pageIndex }}<template v-if="pageCount > 1"> of {{ pageCount }}</template>
+      </template>
     </p>
 
     <Teleport to="body">
@@ -1867,6 +2141,16 @@ onMounted(() => {
             @click="onCtxEditText"
           >
             Edit text…
+          </button>
+        </li>
+        <li v-if="!selectedQuickIsText" role="none">
+          <button
+            type="button"
+            class="thumb-ctx-item"
+            role="menuitem"
+            @click="onCtxToggleBackground"
+          >
+            {{ selectedQuickHasOriginal ? 'Restore original background' : 'Remove background' }}
           </button>
         </li>
         <li role="none">
@@ -2012,7 +2296,9 @@ onMounted(() => {
         aria-modal="true"
         aria-labelledby="save-modal-title"
       >
-        <h2 id="save-modal-title" class="save-modal-title">Save signed PDF</h2>
+        <h2 id="save-modal-title" class="save-modal-title">
+          {{ docKind === 'xlsx' ? 'Save signed workbook' : 'Save signed PDF' }}
+        </h2>
         <p v-if="pdfIsEncrypted" class="save-modal-note">
           This PDF is protected, so it’s saved as a flattened image-based PDF — your signature is
           applied, but the text in the original won’t be selectable.
@@ -2029,19 +2315,13 @@ onMounted(() => {
           <button type="button" class="save-modal-btn save-modal-btn-cancel" @click="onSaveModalCancel">
             Cancel
           </button>
-          <button type="button" class="save-modal-btn save-modal-btn-rename" @click="onSaveModalRename">
-            Rename…
-          </button>
           <button type="button" class="save-modal-btn save-modal-btn-ok" @click="onSaveModalOk">
-            OK
+            Download
           </button>
         </div>
-        <p class="save-modal-hint">
-          OK opens the save dialog with the default folder (Documents). Rename… uses Downloads as the
-          starting folder so you can pick another location.
-        </p>
       </div>
     </Teleport>
+    <BuildStamp />
   </div>
 </template>
 
@@ -2251,6 +2531,25 @@ onMounted(() => {
   cursor: pointer;
 }
 
+.image-panel-privacy {
+  margin: 0 0 10px;
+  font-size: 0.72rem;
+  line-height: 1.4;
+  color: #8a8886;
+}
+
+.image-panel-forget {
+  display: block;
+  margin-top: 4px;
+  padding: 0;
+  font-size: inherit;
+  color: #a4262c;
+  background: none;
+  border: none;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .image-panel-clear:hover {
   background: #fde8e8;
   border-color: #c05050;
@@ -2337,6 +2636,10 @@ onMounted(() => {
   cursor: pointer;
   border-radius: 2px;
   transition: box-shadow 0.15s ease;
+}
+
+.page-sheet--cells {
+  cursor: cell;
 }
 
 .page-sheet:last-child {
